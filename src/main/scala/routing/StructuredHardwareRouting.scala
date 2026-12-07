@@ -4,18 +4,65 @@ import chisel3._
 import chisel3.util._
 
 import constellation.topology.{
-  GridNodeIdLayout, HierarchicalNodeIdLayout, NodeIdLayout,
+  DirectionalPort, GridNodeIdLayout, HierarchicalNodeIdLayout, NodeIdLayout,
   HierarchicalTopology, Mesh2DLikePhysicalTopology, RucheMesh2D, TerminalNodeIdLayout,
   TerminalRouter}
 import HardwareNodeId._
 
 /** Compact RTL implementations for routing relations over structured node IDs. */
 object StructuredHardwareRouting {
+  /** A fixed output direction reduces routing to comparisons with the current
+    * node, without decoding a runtime neighbor ID. Guard subtraction by its
+    * direction so finite-width arithmetic cannot wrap across an edge.
+    */
+  private def towardPort(port: DirectionalPort, node: UInt, dest: UInt): Bool = {
+    if (port.span == 0) false.B
+    else {
+      val toward = if (port.sign > 0) dest > node else dest < node
+      if (port.span == 1) toward
+      else {
+        val distance = if (port.sign > 0) dest - node else node - dest
+        toward && distance >= port.span.U
+      }
+    }
+  }
+
+  private def directionalRoute(
+    next: HardwareRoutingChannel,
+    flow: HardwareRoutingFlow,
+    layout: GridNodeIdLayout,
+    firstDim: Option[Int] = None,
+    rucheFactors: Option[(Int, Int)] = None): Bool = {
+    val port = next.port.get
+    val (nodeX, nodeY) = grid(next.src, layout)
+    val (destX, destY) = grid(flow.egressNode, layout)
+    val (node, dest) = if (port.axis == 0) (nodeX, destX) else (nodeY, destY)
+    val dimensionAllowed = firstDim match {
+      case Some(0) if port.axis == 1 => destX === nodeX
+      case Some(first) if first != 0 && port.axis == 0 => destY === nodeY
+      case _ => true.B
+    }
+    val preferred = rucheFactors.map { factors =>
+      val factor = if (port.axis == 0) factors._1 else factors._2
+      if (port.span == 1 && factor > 1) {
+        val distance = if (port.sign > 0) dest - node else node - dest
+        distance < factor.U
+      } else {
+        // Factor one creates parallel links; both links have the same legal
+        // next node and therefore retain the reference routing semantics.
+        (port.span == 1 || (factor > 1 && port.span == factor)).B
+      }
+    }.getOrElse(true.B)
+    dimensionAllowed && towardPort(port, node, dest) && preferred
+  }
+
   def meshDimensionOrdered(topo: Mesh2DLikePhysicalTopology, firstDim: Int): HardwareRouting = {
     val layout = NodeIdLayout(topo).asInstanceOf[GridNodeIdLayout]
     new HardwareRouting {
+      override val supportsDirectionalPorts = true
       def apply(source: HardwareRoutingChannel, next: HardwareRoutingChannel,
         flow: HardwareRoutingFlow): Bool = {
+        if (next.port.nonEmpty) return directionalRoute(next, flow, layout, Some(firstDim))
         val (nextX, nextY) = grid(next.dst, layout)
         val (nodeX, nodeY) = grid(next.src, layout)
         val (destX, destY) = grid(flow.egressNode, layout)
@@ -38,12 +85,15 @@ object StructuredHardwareRouting {
       } else {
         Mux(distance >= factor.U, factor.U, 1.U)
       }
-      next === Mux(dest > node, node + step, node - step)
+      dest =/= node && next === Mux(dest > node, node + step, node - step)
     }
 
     new HardwareRouting {
+      override val supportsDirectionalPorts = true
       def apply(source: HardwareRoutingChannel, next: HardwareRoutingChannel,
         flow: HardwareRoutingFlow): Bool = {
+        if (next.port.nonEmpty) return directionalRoute(next, flow, layout,
+          Some(firstDim), Some((topo.xRucheFactor, topo.yRucheFactor)))
         val (nextX, nextY) = grid(next.dst, layout)
         val (nodeX, nodeY) = grid(next.src, layout)
         val (destX, destY) = grid(flow.egressNode, layout)
@@ -61,8 +111,10 @@ object StructuredHardwareRouting {
   def meshMinimal(topo: Mesh2DLikePhysicalTopology): HardwareRouting = {
     val layout = NodeIdLayout(topo).asInstanceOf[GridNodeIdLayout]
     new HardwareRouting {
+      override val supportsDirectionalPorts = true
       def apply(source: HardwareRoutingChannel, next: HardwareRoutingChannel,
         flow: HardwareRoutingFlow): Bool = {
+        if (next.port.nonEmpty) return directionalRoute(next, flow, layout)
         val (nextX, nextY) = grid(next.dst, layout)
         val (nodeX, nodeY) = grid(next.src, layout)
         val (destX, destY) = grid(flow.egressNode, layout)
@@ -83,8 +135,10 @@ object StructuredHardwareRouting {
         Mux(dest < node, next < node && next >= dest, false.B))
 
     new HardwareRouting {
+      override val supportsDirectionalPorts = true
       def apply(source: HardwareRoutingChannel, next: HardwareRoutingChannel,
         flow: HardwareRoutingFlow): Bool = {
+        if (next.port.nonEmpty) return directionalRoute(next, flow, layout)
         val (nextX, nextY) = grid(next.dst, layout)
         val (nodeX, nodeY) = grid(next.src, layout)
         val (destX, destY) = grid(flow.egressNode, layout)
@@ -130,6 +184,8 @@ object StructuredHardwareRouting {
     escape: HardwareRouting,
     normal: HardwareRouting,
     nEscapeChannels: Int): HardwareRouting = new HardwareRouting {
+    override val supportsDirectionalPorts =
+      escape.supportsDirectionalPorts && normal.supportsDirectionalPorts
     def apply(source: HardwareRoutingChannel, next: HardwareRoutingChannel,
       flow: HardwareRoutingFlow): Bool = {
       val nextIsEscape = next.vc < nEscapeChannels.U
@@ -152,6 +208,7 @@ object StructuredHardwareRouting {
     base: HardwareRouting,
     n: Int,
     nDedicatedChannels: Int): HardwareRouting = new HardwareRouting {
+    override val supportsDirectionalPorts = base.supportsDirectionalPorts
     private def lowerVc(vc: UInt): UInt = Mux(vc < (n * nDedicatedChannels).U,
       vc % nDedicatedChannels.U,
       nDedicatedChannels.U + vc - (n * nDedicatedChannels).U)
@@ -172,6 +229,7 @@ object StructuredHardwareRouting {
   def blockingVirtualSubnetworks(
     base: HardwareRouting,
     nDedicated: Int): HardwareRouting = new HardwareRouting {
+    override val supportsDirectionalPorts = base.supportsDirectionalPorts
     def apply(source: HardwareRoutingChannel, next: HardwareRoutingChannel,
       flow: HardwareRoutingFlow): Bool = {
       val offset = flow.vNetId * nDedicated.U
@@ -310,4 +368,3 @@ object StructuredHardwareRouting {
     }
   }
 }
-

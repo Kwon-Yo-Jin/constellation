@@ -85,7 +85,7 @@ class InputBuffer(cParam: ChannelParams)(implicit p: Parameters) extends Module 
     val tails = RegInit(VecInit(starts.map(_.U(log2Ceil(fullSize).W))))
     val empty = (heads zip tails).map(t => t._1 === t._2)
 
-    val qs = Seq.fill(nVirtualChannels) { Module(new Queue(new BaseFlit(cParam.payloadBits), 1, pipe=true)) }
+    val qs = Seq.fill(nVirtualChannels) { Module(new Queue(new BaseFlit(cParam.payloadBits), entries = 2, pipe = false, flow = false)) }
     qs.foreach(_.io.enq.valid := false.B)
     qs.foreach(_.io.enq.bits := DontCare)
 
@@ -117,6 +117,7 @@ class InputBuffer(cParam: ChannelParams)(implicit p: Parameters) extends Module 
       val to_q = OHToUInt(to_q_oh)
       when (can_to_q.orR) {
         val head = Mux1H(to_q_oh, heads)
+        val read_flit = mem.read(head)
         heads(to_q) := Mux(
           head === Mux1H(to_q_oh, ends.map(_ - 1).map(_ max 0).map(_.U)),
           Mux1H(to_q_oh, starts.map(_.U)),
@@ -124,7 +125,7 @@ class InputBuffer(cParam: ChannelParams)(implicit p: Parameters) extends Module 
         for (i <- 0 until nVirtualChannels) {
           when (to_q_oh(i)) {
             qs(i).io.enq.valid := true.B
-            qs(i).io.enq.bits := mem.read(head)
+            qs(i).io.enq.bits := read_flit
           }
         }
       }

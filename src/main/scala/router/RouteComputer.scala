@@ -11,6 +11,7 @@ import freechips.rocketchip.rocket.DecodeLogic
 import constellation.channel._
 import constellation.routing.{FlowRoutingBundle, FlowRoutingInfo, HardwareRoutingChannel, HardwareRoutingFlow}
 import constellation.noc.{HasNoCParams}
+import constellation.topology.GridDirectionalPortLayout
 
 class RouteComputerReq(implicit val p: Parameters) extends Bundle with HasNoCParams {
   val src_virt_id = UInt(virtualChannelBits.W)
@@ -31,7 +32,8 @@ class RouteComputer(
   val inParams: Seq[ChannelParams],
   val outParams: Seq[ChannelParams],
   val ingressParams: Seq[IngressChannelParams],
-  val egressParams: Seq[EgressChannelParams]
+  val egressParams: Seq[EgressChannelParams],
+  val directionalPortLayout: Option[GridDirectionalPortLayout] = None
 )(implicit val p: Parameters) extends Module
     with HasRouterInputParams
     with HasRouterOutputParams
@@ -56,10 +58,11 @@ class RouteComputer(
 
       routingRelation.hardwareRouting match {
         case Some(hardwareRouting) =>
+          val useDirections = directionalPortLayout.nonEmpty && hardwareRouting.supportsDirectionalPorts
           val contextMatches = compatibleContexts.map { context =>
             io.node_id === runtimeNodeId(context.nodeId).U
           }
-          val sourceNode = if (i < nInputs) {
+          val sourceNode = if (i < nInputs && !useDirections) {
             Mux1H(compatibleContexts.zip(contextMatches).map { case (context, active) =>
               active -> runtimeNodeId(context.inParams(i).srcId).U(nodeIdBits.W)
             })
@@ -79,7 +82,7 @@ class RouteComputer(
 
           (0 until nAllOutputs).foreach { o =>
             if (o < nOutputs) {
-              val nextNode = Mux1H(
+              val nextNode = if (useDirections) io.node_id else Mux1H(
                 compatibleContexts.zip(contextMatches).map { case (context, active) =>
                   active -> runtimeNodeId(context.outParams(o).destId).U(nodeIdBits.W)
                 })
@@ -94,7 +97,8 @@ class RouteComputer(
                   nextNode,
                   outVId.U,
                   outParams(o).nVirtualChannels,
-                  false.B)
+                  false.B,
+                  port = if (useDirections) Some(directionalPortLayout.get.ports(o)) else None)
                 resp.vc_sel(o)(outVId) :=
                   outputActive && hardwareRouting(source, next, flow)
               }

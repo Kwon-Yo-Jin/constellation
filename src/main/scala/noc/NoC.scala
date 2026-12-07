@@ -13,7 +13,7 @@ import freechips.rocketchip.prci._
 import constellation.router._
 import constellation.channel._
 import constellation.routing.{ChannelRoutingInfo, FlowRoutingInfo, RoutingRelation}
-import constellation.topology.{PhysicalTopology, UnidirectionalLine}
+import constellation.topology.{DirectionalPortLayout, PhysicalTopology, UnidirectionalLine}
 
 
 class NoCTerminalIO(
@@ -74,18 +74,16 @@ class NoC(nocParams: NoCParams)(implicit p: Parameters) extends LazyModule {
     }
   }
 
-  /** Give every router the largest port envelope required by this topology.
-    * Real ports are kept as a prefix; inactive suffix ports are connected to
-    * local tie-offs below. This is topology-independent: a mesh naturally
-    * produces four network ports, while trees, rings, hierarchical networks,
-    * and custom topologies use their own maximum directed degree.
-    */
-  private val maxNetworkInputs = (0 until nNodes).map { dst =>
+  // Structured meshes reserve a slot for every direction, including absent
+  // boundary links and channels removed by flow pruning. Other topologies
+  // retain the compact, maximum-degree port envelope.
+  private val topologyPortLayout = DirectionalPortLayout(nocParams.topology)
+  private val maxNetworkInputs = topologyPortLayout.map(_.nPorts).getOrElse((0 until nNodes).map { dst =>
     (0 until nNodes).filter(_ != dst).map(src => nocParams.topology.channelMultiplicity(src, dst)).sum
-  }.max
-  private val maxNetworkOutputs = (0 until nNodes).map { src =>
+  }.max)
+  private val maxNetworkOutputs = topologyPortLayout.map(_.nPorts).getOrElse((0 until nNodes).map { src =>
     (0 until nNodes).filter(_ != src).map(dst => nocParams.topology.channelMultiplicity(src, dst)).sum
-  }.max
+  }.max)
   private val maxTerminalInputs = actualRouterContexts.map(_.ingressParams.size).max
   private val maxTerminalOutputs = actualRouterContexts.map(_.egressParams.size).max
 
@@ -102,6 +100,22 @@ class NoC(nocParams: NoCParams)(implicit p: Parameters) extends LazyModule {
   private val useUniformRouterEnvelope =
     allChannelParams.map(channelShapeIgnoringActivity).distinct.size <= 1 &&
       actualRouterContexts.map(routerBodyShape).distinct.size == 1
+
+  private val directionalPortLayout = topologyPortLayout.filter(_ => useUniformRouterEnvelope)
+
+  private def networkSlots(params: Seq[ChannelParams], incoming: Boolean): Seq[Int] =
+    directionalPortLayout match {
+      case None => params.indices
+      case Some(layout) =>
+        val parallelIndices = mutable.Map.empty[(Int, Int), Int].withDefaultValue(0)
+        params.map { channel =>
+          val key = channel.srcId -> channel.destId
+          val parallelIndex = parallelIndices(key)
+          parallelIndices(key) += 1
+          if (incoming) layout.inputSlot(channel.srcId, channel.destId, parallelIndex)
+          else layout.outputSlot(channel.srcId, channel.destId, parallelIndex)
+        }
+    }
 
   private val networkTemplate = allChannelParams.headOption.orElse {
     Option.when(maxNetworkInputs + maxNetworkOutputs > 0) {
@@ -155,9 +169,15 @@ class NoC(nocParams: NoCParams)(implicit p: Parameters) extends LazyModule {
 
   private def paddedContext(context: RouterRoutingContext): RouterRoutingContext = {
     val nodeId = context.nodeId
+    def networkPorts(params: Seq[ChannelParams], incoming: Boolean, count: Int): Seq[ChannelParams] = {
+      val slots = networkSlots(params, incoming)
+      require(slots.distinct.size == slots.size, s"Duplicate network port at router $nodeId")
+      val bySlot = slots.zip(params).toMap
+      Seq.tabulate(count)(slot => bySlot.getOrElse(slot, dummyChannel(nodeId)))
+    }
     context.copy(
-      inParams = context.inParams ++ Seq.fill(maxNetworkInputs - context.inParams.size)(dummyChannel(nodeId)),
-      outParams = context.outParams ++ Seq.fill(maxNetworkOutputs - context.outParams.size)(dummyChannel(nodeId)),
+      inParams = networkPorts(context.inParams, incoming = true, maxNetworkInputs),
+      outParams = networkPorts(context.outParams, incoming = false, maxNetworkOutputs),
       ingressParams = context.ingressParams ++
         Seq.fill(maxTerminalInputs - context.ingressParams.size)(dummyIngress(nodeId)),
       egressParams = context.egressParams ++
@@ -212,7 +232,10 @@ class NoC(nocParams: NoCParams)(implicit p: Parameters) extends LazyModule {
         egressIds = context.egressParams.map(_.egressId),
         routingContexts = routerRoutingContexts,
         topologyRoutingContexts = actualRouterContexts,
-        topologyContext = topologyContext
+        topologyContext = topologyContext,
+        realInputSlots = networkSlots(topologyContext.inParams, incoming = true),
+        realOutputSlots = networkSlots(topologyContext.outParams, incoming = false),
+        directionalPortLayout = directionalPortLayout
       )(iP)
       val cloneKey = context.hardwareShape ->
         Option.when(!useUniformRouterEnvelope && !hasUniformUnconvertedPayload)(i)
@@ -270,16 +293,15 @@ class NoC(nocParams: NoCParams)(implicit p: Parameters) extends LazyModule {
     terminalInputs: Seq[IngressChannelSourceNode],
     terminalOutputs: Seq[EgressChannelDestNode])
 
-  // Bind every inactive suffix port to a local diplomatic endpoint. Signal
+  // Bind every inactive port to a local diplomatic endpoint. Signal
   // values are driven/consumed in Impl so these ports remain inert in RTL.
   private val routerTieOffNodes = routers.map { router =>
     val context = routerHardwareContexts(router.nodeId)
-    val channelInputs = router.destNodes.drop(router.realDestNodes.size).map { _ =>
+    val channelInputs = router.unusedDestNodes.map { _ =>
       ChannelSourceNode(router.nodeId)
     }
-    val channelOutputs = router.sourceNodes.drop(router.realSourceNodes.size).zipWithIndex.map {
-      case (_, offset) =>
-        val portId = router.realSourceNodes.size + offset
+    val channelOutputs = router.unusedOutputSlots.map {
+      portId =>
         ChannelDestNode(context.outParams(portId))
     }
     val terminalInputs = router.ingressNodes.drop(router.realIngressNodes.size).map { _ =>
@@ -292,11 +314,11 @@ class NoC(nocParams: NoCParams)(implicit p: Parameters) extends LazyModule {
     }
     router_sink_domains(router.nodeId) {
       implicit val p: Parameters = iP
-      router.destNodes.drop(router.realDestNodes.size).zip(channelInputs).foreach {
+      router.unusedDestNodes.zip(channelInputs).foreach {
         case (dest, source) =>
         dest := source
       }
-      router.sourceNodes.drop(router.realSourceNodes.size).zip(channelOutputs).foreach {
+      router.unusedSourceNodes.zip(channelOutputs).foreach {
         case (source, dest) =>
           dest := source
       }

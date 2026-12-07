@@ -11,6 +11,7 @@ import freechips.rocketchip.util._
 import constellation.channel._
 import constellation.routing.{FlowRoutingInfo, RoutingRelation}
 import constellation.noc.{HasNoCParams}
+import constellation.topology.GridDirectionalPortLayout
 
 case class UserRouterParams(
   // Payload width. Must match payload width on all channels attached to this routing node
@@ -185,7 +186,10 @@ class Router(
   egressIds: Seq[Int],
   routingContexts: Seq[RouterRoutingContext],
   topologyRoutingContexts: Seq[RouterRoutingContext],
-  topologyContext: RouterRoutingContext
+  topologyContext: RouterRoutingContext,
+  val realInputSlots: Seq[Int],
+  val realOutputSlots: Seq[Int],
+  directionalPortLayout: Option[GridDirectionalPortLayout]
 )(implicit p: Parameters) extends LazyModule with HasNoCParams with HasRouterParams {
   val allPreDiplomaticInParams = preDiplomaticInParams ++ preDiplomaticIngressParams
 
@@ -194,12 +198,17 @@ class Router(
   val ingressNodes = preDiplomaticIngressParams.map(u => IngressChannelDestNode(u))
   val egressNodes = egressIds.map(u => EgressChannelSourceNode(u))
 
-  // The diplomatic boundary can include inactive padding ports so every
-  // router in a NoC has the same module interface. Keep the real-prefix views
-  // for physical topology and terminal wiring; the remaining nodes are tied
-  // off by NoC.
-  val realDestNodes = destNodes.take(topologyContext.inParams.size)
-  val realSourceNodes = sourceNodes.take(topologyContext.outParams.size)
+  // Mesh ports keep their direction even at boundaries and after flow pruning.
+  // Real-node views follow the topology channel order for physical wiring;
+  // holes in the fixed interface are tied off by NoC.
+  require(realInputSlots.size == topologyContext.inParams.size)
+  require(realOutputSlots.size == topologyContext.outParams.size)
+  val realDestNodes = realInputSlots.map(destNodes(_))
+  val realSourceNodes = realOutputSlots.map(sourceNodes(_))
+  val unusedInputSlots = destNodes.indices.filterNot(realInputSlots.contains)
+  val unusedOutputSlots = sourceNodes.indices.filterNot(realOutputSlots.contains)
+  val unusedDestNodes = unusedInputSlots.map(destNodes(_))
+  val unusedSourceNodes = unusedOutputSlots.map(sourceNodes(_))
   val realIngressNodes = ingressNodes.take(topologyContext.ingressParams.size)
   val realEgressNodes = egressNodes.take(topologyContext.egressParams.size)
 
@@ -284,7 +293,7 @@ class Router(
       VCAllocatorParams(routingContexts, inParams, outParams, ingressParams, egressParams)
     )(p))
     val route_computer = Module(new RouteComputer(
-      routingContexts, inParams, outParams, ingressParams, egressParams))
+      routingContexts, inParams, outParams, ingressParams, egressParams, directionalPortLayout))
 
     all_input_units.foreach(_.io.node_id := runtimeNodeId)
     input_units.zipWithIndex.foreach { case (u, i) => u.io.port_id := i.U }

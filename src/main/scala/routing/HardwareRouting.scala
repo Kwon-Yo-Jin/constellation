@@ -1,7 +1,7 @@
 package constellation.routing
 
 import chisel3._
-import constellation.topology.{GridNodeIdLayout, HierarchicalNodeIdLayout, TerminalNodeIdLayout}
+import constellation.topology.{DirectionalPort, GridNodeIdLayout, HierarchicalNodeIdLayout, TerminalNodeIdLayout}
 
 object HardwareNodeId {
   def grid(id: UInt, layout: GridNodeIdLayout): (UInt, UInt) =
@@ -28,14 +28,16 @@ case class HardwareRoutingChannel(
   dst: UInt,
   vc: UInt,
   nVC: Int,
-  isIngress: Bool) {
+  isIngress: Bool,
+  port: Option[DirectionalPort] = None) {
   def copyWith(
     src: UInt = src,
     dst: UInt = dst,
     vc: UInt = vc,
     nVC: Int = nVC,
-    isIngress: Bool = isIngress): HardwareRoutingChannel =
-    HardwareRoutingChannel(src, dst, vc, nVC, isIngress)
+    isIngress: Bool = isIngress,
+    port: Option[DirectionalPort] = port): HardwareRoutingChannel =
+    HardwareRoutingChannel(src, dst, vc, nVC, isIngress, port)
 }
 
 case class HardwareRoutingFlow(
@@ -51,9 +53,13 @@ case class HardwareRoutingFlow(
 
 /** An RTL equivalent of RoutingRelation.rel for structured runtime node IDs. */
 trait HardwareRouting {
+  /** With next.port supplied, source.src and next.dst are not needed by this
+    * implementation. This lets a router omit per-node neighbor-ID lookup.
+    */
+  def supportsDirectionalPorts: Boolean = false
+
   def apply(
     source: HardwareRoutingChannel,
     next: HardwareRoutingChannel,
     flow: HardwareRoutingFlow): Bool
 }
-
